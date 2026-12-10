@@ -163,3 +163,54 @@ test('同一回执的原始行号只以首次匹配为准', () => {
   const different = serialized + '\n' + JSON.stringify(ack('chosen', 15));
   assert.throws(() => captureReceipt(different, new Set([5]), 'chosen'), /同名且内容不一致/);
 });
+
+test('换版过渡只收既有会话，未知归属既不承接新客也不证明既有资格', () => {
+  const second = { ...port, index: 6, id: 'dock-dc' };
+  const inputs = [
+    { kind: 'slot', ...frame(1, 5), layout: 'legacy', phase: 'normal', ranked: true },
+    { kind: 'slot', ...frame(2, 6, { port: 6 }), layout: 'legacy', phase: 'normal', ranked: true },
+    { kind: 'slot', ...frame(3, 14), layout: 'extended', phase: 'transition', ranked: true },
+    { kind: 'slot', ...frame(4, 15, { port: 6 }), layout: 'legacy', phase: 'normal', ranked: true },
+    { kind: 'slot', ...frame(5, 22), layout: 'unknown', phase: 'unknown', ranked: false },
+  ];
+  const { ports, origins } = replayStation(inputs, { ...manifest, ports: [port, second] }, true);
+  const one = ports.get(5);
+  const legacy = decisionAt(10, one);
+  assert.deepEqual(legacy.service, { existingSession: 'continue', newSession: 'accept' });
+  const transition = decisionAt(14, one);
+  assert.equal(transition.layout.phase, 'transition');
+  assert.deepEqual(transition.service, { existingSession: 'continue', newSession: 'hold' });
+  const unproven = decisionAt(22, one);
+  assert.equal(unproven.layout.layout, 'unknown');
+  assert.equal(unproven.layout.proven, false);
+  assert.deepEqual(unproven.service, { existingSession: 'unknown', newSession: 'unknown' });
+  assert.equal(decisionAt(20, ports.get(6)).service.newSession, 'accept');
+  assert.equal(origins.get(3).service.newSession, 'hold');
+  assert.equal(origins.get(5).service.existingSession, 'unknown');
+});
+
+test('同一槽的明确布局副本优先于结构合法但未证明的副本，冲突明确归属拒绝', async () => {
+  const common = { kind: 'slot', sequence: 1, tick: 5, port: 5, bits: idleBits, availableAmps: 80,
+    session: 0, meterWatts: 0, fault: 0, shaPosition: 40 };
+  const bare = { ...common, file: 'bare.bin', layout: 0, phase: 0 };
+  const tagged = { ...common, file: 'tagged.bin', layout: 2, phase: 1 };
+  const replayTagged = { ...tagged, layout: 'extended', phase: 'transition', ranked: true };
+  const first = replayStation([{ ...replayTagged, kind: 'slot' }],
+    { ...manifest, ports: [port] }, true).origins.get(1);
+  assert.equal(first.service.newSession, 'hold');
+  const snapshot = (file, events) => ({
+    abi: 2, file, capacity: 8, cursor: 1, captureTick: 10, first: 1,
+    records: new Map(events.map((event) => [event.sequence, event])), diagnostics: [],
+  });
+  const { assembleSnapshots } = await import('../recorder/coverage.js');
+  const merged = assembleSnapshots([
+    snapshot('bare.bin', [bare]),
+    snapshot('tagged.bin', [tagged]),
+  ]);
+  assert.equal(merged.records.get(1).layout, 'extended');
+  assert.equal(merged.records.get(1).phase, 'transition');
+  const conflicting = snapshot('other.bin', [{ ...tagged, layout: 1, phase: 0 }]);
+  assert.throws(() => assembleSnapshots([
+    snapshot('tagged.bin', [tagged]), conflicting,
+  ]), /布局归属互相矛盾/);
+});

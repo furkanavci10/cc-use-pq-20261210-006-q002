@@ -1,5 +1,8 @@
 import { id, MAX_TICK, record, uint } from '../recorder/contract.js';
-import { classifications, compare, connectorTotals, durations, handsetImpact, mismatchEpisodes } from './reconcile.js';
+import {
+  classificationSet, comparison, connectorTotals, durations, guidanceErrors, handsetImpact,
+  layoutDurations, mismatchEpisodes, serviceSegments, unprovenBoundaries,
+} from './reconcile.js';
 
 const SHA = /^[a-f0-9]{64}$/;
 const REASONS = new Set([
@@ -7,6 +10,9 @@ const REASONS = new Set([
   'physical-use', 'self-test-pending', 'capacity-below-contract', 'confirmed-idle',
   'idle-not-yet-confirmed', 'before-first-observation', 'observation-expired', 'controller-gap',
 ]);
+const LAYOUTS = new Set(['legacy', 'extended', 'unknown']);
+const PHASES = new Set(['normal', 'transition', 'unknown']);
+const SERVICE = new Set(['continue', 'accept', 'hold', 'unknown']);
 
 function assert(value, description) {
   if (!value) {
@@ -39,8 +45,35 @@ function validateOrigin(origin, cursor) {
   }
 }
 
+function validateLayout(layout, where) {
+  record(layout, ['layout', 'phase', 'proven'], where);
+  assert(LAYOUTS.has(layout.layout) && PHASES.has(layout.phase), where);
+  assert(typeof layout.proven === 'boolean', where);
+  assert(layout.layout === 'unknown'
+    ? layout.phase === 'unknown' && !layout.proven
+    : layout.phase !== 'unknown' && layout.proven, `${where}的自证结论`);
+}
+
+function validateService(service, layout, where) {
+  record(service, ['existingSession', 'newSession'], where);
+  assert(SERVICE.has(service.existingSession) && SERVICE.has(service.newSession), where);
+  if (layout.layout === 'unknown') {
+    assert(service.existingSession === 'unknown' && service.newSession === 'unknown',
+      `${where}的无归属服务资格`);
+    return;
+  }
+  assert(service.existingSession === 'continue', where);
+  const expected = layout.phase === 'transition' ? 'hold' : 'accept';
+  assert(service.newSession === expected, `${where}的过渡期服务资格`);
+}
+
 function validateSite(site, coverage, from) {
-  assert(site && ['available', 'occupied', 'blocked', 'unknown'].includes(site.state)
+  assert(site !== null && typeof site === 'object' && !Array.isArray(site), '枪口物理状态');
+  const optional = [];
+  if (site.state === 'available') optional.push('sinceEvidence');
+  if (site.reason === 'controller-fault') optional.push('fault');
+  record(site, ['state', 'reason', 'evidence', ...optional], '枪口物理状态');
+  assert(['available', 'occupied', 'blocked', 'unknown'].includes(site.state)
     && REASONS.has(site.reason), '枪口物理状态');
   validateOrigin(site.evidence, coverage.cursor);
   if (site.evidence?.file) {
@@ -70,29 +103,61 @@ function validateReceipt(platform, row, policy) {
   uint(receipt.sourceSequence, 1, 0x7ffffffe, '发布依据序号');
 }
 
-function validatePort(port, report) {
-  record(port, ['index', 'id', 'connector', 'minimumAmps', 'durations', 'episodes', 'timeline'], '报告枪口');
+function validatePort(port, report, extended) {
+  const keys = ['index', 'id', 'connector', 'minimumAmps', 'durations', 'episodes', 'timeline',
+    ...(extended ? ['layouts', 'layoutBoundaries', 'serviceIntervals', 'misguidance'] : [])];
+  record(port, keys, '报告枪口');
   id(port.id, '报告枪口');
   uint(port.index, 1, 32, '枪口编号');
   uint(port.minimumAmps, 1, 1000, '最低服务电流');
   assert(['ac', 'dc'].includes(port.connector) && Array.isArray(port.timeline), '枪类或时间明细');
   let cursor = report.period.from;
   for (const row of port.timeline) {
-    record(row, ['from', 'to', 'classification', 'effect', 'site', 'platform'], '复盘区间');
-    assert(row.from === cursor && classifications.includes(row.classification), '区间连续性或结果类别');
+    record(row, ['from', 'to', 'classification', 'effect', ...(extended ? ['layout', 'service'] : []),
+      'site', 'platform'], '复盘区间');
+    assert(row.from === cursor && classificationSet(extended).includes(row.classification),
+      '区间连续性或结果类别');
     cursor = uint(row.to, cursor + 1, report.period.to, '区间结束');
     validateSite(row.site, report.coverage, row.from);
     validateReceipt(row.platform, row, report.policy);
-    const classification = compare(row.site.state, row.platform.status);
+    if (extended) {
+      validateLayout(row.layout, '复盘区间的布局归属');
+      validateService(row.service, row.layout, '复盘区间的服务资格');
+    }
+    const classification = extended
+      ? comparison(row.site.state, row.platform.status, row.layout)
+      : comparison(row.site.state, row.platform.status, null);
     assert(row.classification === classification && row.effect === handsetImpact(classification),
       '现场、平台和影响分类互相矛盾');
   }
   assert(cursor === report.period.to, '报告中存在复盘空洞');
-  assert(equal(port.durations, durations(port.timeline))
+  assert(equal(port.durations, durations(port.timeline, extended))
     && equal(port.episodes, mismatchEpisodes(port.timeline)), '汇总数值与明细不一致');
+  if (extended) {
+    assert(equal(port.layouts, layoutDurations(port.timeline))
+      && equal(port.layoutBoundaries, unprovenBoundaries(port.timeline))
+      && equal(port.serviceIntervals, serviceSegments(port.timeline))
+      && equal(port.misguidance, guidanceErrors(port.timeline)), '布局归属汇总与明细不一致');
+  }
 }
 
-function validateCoverage(coverage, end) {
+function validateSnapshots(coverage, extended) {
+  const files = new Set();
+  let clock = 0;
+  let sequence = 0;
+  for (const snap of coverage.snapshots) {
+    record(snap, extended ? ['abi', 'file', 'cursor', 'captureTick', 'sha256']
+      : ['file', 'cursor', 'captureTick', 'sha256'], '环快照标识');
+    assert(hash(snap.sha256) && typeof snap.file === 'string' && !files.has(snap.file), '快照身份重复');
+    assert(extended ? (snap.abi === 1 || snap.abi === 2) : snap.abi === undefined, '环快照 ABI');
+    files.add(snap.file);
+    clock = uint(snap.captureTick, clock, coverage.captureTick, '快照时刻');
+    sequence = uint(snap.cursor, sequence, coverage.cursor, '快照游标');
+  }
+  assert(clock === coverage.captureTick && sequence === coverage.cursor, '末次快照与覆盖不一致');
+}
+
+function validateCoverage(coverage, end, extended) {
   record(coverage, ['cursor', 'captureTick', 'committed', 'duplicates', 'missing', 'gaps',
     'snapshots', 'unusableCopies'], '报告中的控制器覆盖');
   uint(coverage.cursor, 0, 0x7ffffffe, '覆盖游标');
@@ -123,17 +188,8 @@ function validateCoverage(coverage, end) {
     missing += gap.last - gap.first + 1;
   }
   assert(missing === coverage.missing, '缺采数与覆盖区间不一致');
-  const files = new Set();
-  let clock = 0;
-  let sequence = 0;
-  for (const snap of coverage.snapshots) {
-    record(snap, ['file', 'cursor', 'captureTick', 'sha256'], '环快照标识');
-    assert(hash(snap.sha256) && typeof snap.file === 'string' && !files.has(snap.file), '快照身份重复');
-    files.add(snap.file);
-    clock = uint(snap.captureTick, clock, coverage.captureTick, '快照时刻');
-    sequence = uint(snap.cursor, sequence, coverage.cursor, '快照游标');
-  }
-  assert(clock === coverage.captureTick && sequence === coverage.cursor, '末次快照与覆盖不一致');
+  validateSnapshots(coverage, extended);
+  const files = new Set(coverage.snapshots.map(({ file }) => file));
   for (const copy of coverage.unusableCopies) {
     record(copy, ['sequence', 'position', 'reason', 'file'], '不可采信的环槽副本');
     uint(copy.sequence, 1, coverage.cursor, '环槽序号');
@@ -155,26 +211,57 @@ function validateGateway(gateway) {
     '发布回执数量不一致');
 }
 
+function validateBoundaries(boundaries, ports) {
+  assert(Array.isArray(boundaries), '待核边界');
+  for (const boundary of boundaries) {
+    record(boundary, ['port', 'from', 'to', 'reason', 'evidence'], '待核边界');
+    const port = ports.find(({ id }) => id === boundary.port);
+    assert(port && boundary.from < boundary.to, '待核边界归属');
+    const start = uint(boundary.from, 0, MAX_TICK, '待核边界起点');
+    uint(boundary.to, start + 1, MAX_TICK, '待核边界终点');
+  }
+}
+
+function validateLayoutSection(section, ports) {
+  record(section, ['ports', 'misguidance', 'boundaries'], '报告布局归属');
+  const expected = Object.fromEntries(ports.map((port) => [port.id, {
+    durations: layoutDurations(port.timeline),
+    boundaries: unprovenBoundaries(port.timeline),
+  }]));
+  assert(equal(section.ports, expected), '布局归属与枪口明细不一致');
+  assert(equal(section.misguidance, ports.flatMap((port) => port.misguidance
+    .map((entry) => ({ port: port.id, ...entry })))), '新客引导错误与枪口明细不一致');
+  assert(Array.isArray(section.boundaries)
+    && equal(section.boundaries, ports.flatMap((port) => port.layoutBoundaries
+      .map((entry) => ({ port: port.id, ...entry })))), '待核边界与枪口明细不一致');
+  validateBoundaries(section.boundaries, ports);
+}
+
 export function validateReport(report) {
   record(report, ['schema', 'station', 'boot', 'period', 'policy', 'manifestSha256', 'coverage',
-    'gateway', 'connectorSummary', 'ports'], '复盘内容');
-  assert(report.schema === 1 && hash(report.manifestSha256), '报告版本或来件摘要');
+    'gateway', 'connectorSummary', ...(report.schema === 2 ? ['layouts'] : []), 'ports'],
+  '复盘内容');
+  assert([1, 2].includes(report.schema) && hash(report.manifestSha256), '报告版本或来件摘要');
+  const extended = report.schema === 2;
   id(report.station, '场站');
   uint(report.boot, 1, MAX_TICK, '报告启动代际');
   const { from, to } = report.period;
   uint(from, 0, MAX_TICK - 1, '报告起点');
   uint(to, from + 1, MAX_TICK, '报告终点');
   const { coverage, gateway, ports } = report;
-  validateCoverage(coverage, to);
+  validateCoverage(coverage, to, extended);
   validateGateway(gateway);
   assert(Array.isArray(ports) && ports.length > 0 && ports.length <= 32, '报告枪口数量');
   let index = 0;
   const identities = new Set();
   for (const port of ports) {
-    validatePort(port, report);
+    validatePort(port, report, extended);
     assert(port.index > index && !identities.has(port.id), '报告枪口身份重复');
     index = port.index;
     identities.add(port.id);
   }
-  assert(equal(report.connectorSummary, connectorTotals(ports)), '接口类型归类汇总不一致');
+  assert(equal(report.connectorSummary, connectorTotals(ports, extended)), '接口类型归类汇总不一致');
+  if (extended) {
+    validateLayoutSection(report.layouts, ports);
+  }
 }

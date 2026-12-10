@@ -41,6 +41,7 @@ const commands = {
         controller: full.coverage,
         gateway: full.gateway,
         connectorSummary: full.connectorSummary,
+        ...(full.layouts ? { layouts: full.layouts } : {}),
       };
     },
   },

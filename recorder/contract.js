@@ -105,7 +105,9 @@ function descriptor(object, context, files) {
 
 export function parseManifest(value) {
   record(value, ['schema', 'station', 'boot', 'period', 'ports', 'snapshots', 'gateway', 'policy'], '场站采集声明');
-  if (value.schema !== 1) {
+  // Schema 2 declares that the bundle spans a collection-format change and
+  // that layout attribution must be proven from the snapshots themselves.
+  if (![1, 2].includes(value.schema)) {
     throw new Error('不支持的场站采集声明版本');
   }
   id(value.station, '场站');

@@ -93,6 +93,7 @@ export async function tracePoint(report, directory, portId, tick) {
       frame,
       idleSince: prior,
       publication,
+      ...(point.layout ? { layout: point.layout } : {}),
     },
   };
 }

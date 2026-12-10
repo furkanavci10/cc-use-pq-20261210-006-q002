@@ -32,16 +32,48 @@ function frameDecision(event, port) {
   return { state: 'candidate', reason: 'idle-candidate', evidence };
 }
 
+// The layout tag says which collection format actually produced a record and
+// whether that format was still in its upgrade transition.  A record that is
+// structurally valid but carries no definitive tag can witness the hardware,
+// yet cannot prove which service qualification applies.
+export function layoutOf(event) {
+  const layout = event.layout === 'extended' ? 'extended'
+    : event.layout === 'legacy' ? 'legacy' : 'unknown';
+  const phase = layout === 'unknown' ? 'unknown'
+    : event.phase === 'transition' ? 'transition' : 'normal';
+  return {
+    layout,
+    phase,
+    proven: layout !== 'unknown' && event.ranked !== false,
+  };
+}
+
+export function serviceFor(layout) {
+  if (layout.layout === 'unknown' || !layout.proven) {
+    return { existingSession: 'unknown', newSession: 'unknown' };
+  }
+  if (layout.layout === 'extended' && layout.phase === 'transition') {
+    return { existingSession: 'continue', newSession: 'hold' };
+  }
+  return { existingSession: 'continue', newSession: 'accept' };
+}
+
+function unknownLayout() {
+  return { layout: 'unknown', phase: 'unknown', proven: false };
+}
+
 export class PortTimeline {
-  constructor(port, policy, period) {
+  constructor(port, policy, period, layoutAware = false) {
     this.port = port;
     this.policy = policy;
     this.period = period;
+    this.layoutAware = layoutAware;
     this.current = { state: 'unknown', reason: 'before-first-observation', evidence: null };
     this.since = 0;
     this.until = null;
     this.candidateSince = null;
     this.candidateFrom = null;
+    this.layout = unknownLayout();
     this.segments = [];
   }
 
@@ -49,15 +81,21 @@ export class PortTimeline {
     const from = Math.max(this.since, this.period.from);
     const until = Math.min(to, this.period.to);
     if (from < until) {
-      this.segments.push({ from, to: until, ...this.current });
+      const row = { from, to: until, ...this.current };
+      if (this.layoutAware) {
+        row.layout = this.layout;
+        row.service = serviceFor(this.layout);
+      }
+      this.segments.push(row);
     }
   }
 
-  #replace(tick, next, expires = null) {
+  #replace(tick, next, expires = null, layout = this.layout) {
     this.#emit(tick);
     this.current = next;
     this.since = tick;
     this.until = expires;
+    this.layout = layout;
   }
 
   #resetCandidate() {
@@ -65,11 +103,16 @@ export class PortTimeline {
     this.candidateFrom = null;
   }
 
+  #forgetLayout() {
+    this.layout = unknownLayout();
+  }
+
   #flush(tick) {
     if (this.until !== null && this.until <= tick) {
       const expires = this.until;
       const evidence = this.current.evidence;
       this.#replace(expires, { state: 'unknown', reason: 'observation-expired', evidence });
+      this.#forgetLayout();
       this.#resetCandidate();
     }
   }
@@ -93,7 +136,8 @@ export class PortTimeline {
     } else {
       this.#resetCandidate();
     }
-    this.#replace(event.tick, result, event.tick + this.policy.maxSilence);
+    this.#replace(event.tick, result, event.tick + this.policy.maxSilence,
+      this.layoutAware ? layoutOf(event) : unknownLayout());
     return result;
   }
 
@@ -104,6 +148,7 @@ export class PortTimeline {
       reason: 'controller-gap',
       evidence: { firstMissing: gap.first, lastMissing: gap.last },
     });
+    this.#forgetLayout();
     this.#resetCandidate();
   }
 
@@ -114,9 +159,9 @@ export class PortTimeline {
   }
 }
 
-export function replayStation(events, manifest) {
+export function replayStation(events, manifest, layoutAware = false) {
   const ports = new Map(manifest.ports.map((port) =>
-    [port.index, new PortTimeline(port, manifest.policy, manifest.period)]));
+    [port.index, new PortTimeline(port, manifest.policy, manifest.period, layoutAware)]));
   const origins = new Map();
   const { to } = manifest.period;
   for (const event of events) {
@@ -128,12 +173,18 @@ export function replayStation(events, manifest) {
     } else {
       if (event.tick >= to) break;
       const decision = ports.get(event.port).event(event);
-      origins.set(event.sequence, {
+      const origin = {
         port: event.port,
         tick: event.tick,
         state: decision.state,
         reason: decision.reason,
-      });
+      };
+      if (layoutAware) {
+        const layout = layoutOf(event);
+        origin.layout = layout;
+        origin.service = serviceFor(layout);
+      }
+      origins.set(event.sequence, origin);
     }
   }
   return {

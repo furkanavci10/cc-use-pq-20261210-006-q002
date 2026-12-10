@@ -53,7 +53,14 @@ function statusAtOffer(offer, origins, maxSilence) {
   if (origin.tick + maxSilence <= offer.tick) return 'source-expired';
   if (origin.state === 'unknown') return 'source-unproven';
   const expected = { available: 'free', occupied: 'busy', blocked: 'offline' };
-  return expected[origin.state] === offer.status ? 'supported' : 'status-mismatch';
+  if (expected[origin.state] !== offer.status) return 'status-mismatch';
+  // A free offer asks a new vehicle to come.  During a layout transition the
+  // port may only let an existing session finish, and an unproven layout
+  // cannot establish either service qualification.
+  if (offer.status === 'free' && origin.service && origin.service.newSession !== 'accept') {
+    return origin.service.newSession === 'hold' ? 'source-transition-hold' : 'source-layout-unproven';
+  }
+  return 'supported';
 }
 
 export class GatewayReceipts {

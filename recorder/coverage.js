@@ -1,14 +1,34 @@
 import { MAX_FILE, readDeclared } from './contract.js';
-import { readSnapshot } from './ring.js';
+import { layouts, readSnapshot } from './ring.js';
+
+const PHYSICAL = ['tick', 'port', 'bits', 'fault', 'availableAmps', 'session', 'meterWatts'];
 
 function equivalent(left, right) {
-  const keys = ['tick', 'port', 'bits', 'fault', 'availableAmps', 'session', 'meterWatts'];
-  return keys.every((key) => left[key] === right[key]);
+  return PHYSICAL.every((key) => left[key] === right[key]);
 }
 
-function assemble(snapshots) {
+// Attribution is stronger when a record carries a definitive layout tag or
+// comes from a legacy-ABI snapshot, whose whole ring is legacy by definition.
+function attribution(event, abis) {
+  if (event.layout !== undefined) {
+    if (event.layout === layouts.legacy) {
+      return { layout: 'legacy', phase: 'normal', ranked: true };
+    }
+    if (event.layout === layouts.extended) {
+      return { layout: 'extended', phase: event.phase ? 'transition' : 'normal', ranked: true };
+    }
+    return { layout: 'unknown', phase: 'unknown', ranked: false };
+  }
+  if (abis.get(event.file) === 1) {
+    return { layout: 'legacy', phase: 'normal', ranked: true };
+  }
+  return { layout: 'unknown', phase: 'unknown', ranked: false };
+}
+
+export function assembleSnapshots(snapshots) {
   const records = new Map();
   const diagnostics = [];
+  const abis = new Map(snapshots.map(({ file, abi }) => [file, abi]));
   let duplicates = 0;
   let previous = { cursor: 0, captureTick: 0 };
   for (const snapshot of snapshots) {
@@ -27,12 +47,24 @@ function assemble(snapshots) {
       if (!equivalent(found, event)) {
         throw new Error(`有两份内容不同的已提交环槽，序号 ${event.sequence}`);
       }
+      const kept = attribution(found, abis);
+      const seen = attribution(event, abis);
+      if (kept.ranked && seen.ranked
+          && (kept.layout !== seen.layout || kept.phase !== seen.phase)) {
+        throw new Error(`同一环槽的布局归属互相矛盾，序号 ${event.sequence}`);
+      }
       duplicates++;
+      if (seen.ranked && !kept.ranked) {
+        records.set(event.sequence, event);
+      }
     }
     previous = snapshot;
   }
-  const order = [...records.values()].sort((a, b) => a.sequence - b.sequence);
-  return { records, order, diagnostics, duplicates };
+  const order = [...records.values()]
+    .map((event) => ({ ...event, ...attribution(event, abis) }))
+    .sort((a, b) => a.sequence - b.sequence);
+  const resolved = new Map(order.map((event) => [event.sequence, event]));
+  return { records: resolved, order, diagnostics, duplicates };
 }
 
 function gapsAndReplay(order, cursor) {
@@ -85,14 +117,18 @@ export async function readRecorder(root, manifest) {
     snapshots.push({ ...snapshot, sha256: descriptor.sha256 });
   }
   const last = snapshots.at(-1);
-  const { records, order, diagnostics, duplicates } = assemble(snapshots);
+  const { records, order, diagnostics, duplicates } = assembleSnapshots(snapshots);
   if (last.captureTick < manifest.period.to) {
     throw new Error('最后一次环快照早于复盘时段终点');
   }
   const { events, gaps } = gapsAndReplay(order, last.cursor);
+  // A schema-2 bundle declares the format change; an ABI-2 snapshot proves one
+  // occurred even when the bundle was declared under the older schema.
+  const layoutAware = manifest.schema >= 2 || snapshots.some(({ abi }) => abi >= 2);
   return {
     events,
     records,
+    layoutAware,
     coverage: {
       cursor: last.cursor,
       captureTick: last.captureTick,
@@ -100,9 +136,9 @@ export async function readRecorder(root, manifest) {
       duplicates,
       missing: last.cursor - records.size,
       gaps: gaps.map(({ kind, ...gap }) => gap),
-      snapshots: snapshots.map(({ file, cursor, captureTick, sha256 }) => ({
-        file, cursor, captureTick, sha256,
-      })),
+      snapshots: snapshots.map(({ abi, file, cursor, captureTick, sha256 }) => (layoutAware
+        ? { abi, file, cursor, captureTick, sha256 }
+        : { file, cursor, captureTick, sha256 })),
       unusableCopies: diagnostics,
     },
   };

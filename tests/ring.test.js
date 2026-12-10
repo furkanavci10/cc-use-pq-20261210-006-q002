@@ -109,7 +109,7 @@ test('区分 ABI、截短、启动代际和环头不一致', async () => {
     /容量与文件长度不符/);
   assert.throws(() => ringHeader(base, 'first', 18), /启动代际/);
   const wrongABI = Buffer.from(base);
-  wrongABI.writeUInt16LE(2, 4);
+  wrongABI.writeUInt16LE(3, 4);
   assert.throws(() => ringHeader(wrongABI, 'first', 17), /ABI 不支持/);
   const inconsistent = Buffer.from(base);
   inconsistent.writeUInt32LE(11, 24);
@@ -188,4 +188,41 @@ test('捕获材料的 SHA 变化、软链接与非法 UTF-8 各自拒绝', async
   await assert.rejects(loadManifest(input.directory), /不是 UTF-8/);
   await writeManifest(input.directory, input.manifest);
   assert.equal((await loadManifest(input.directory)).manifest.station, 'ring-rehearsal');
+});
+
+test('ABI 2 布局标签区分旧版、新版常规、过渡与结构合法但未证明归属', async () => {
+  const input = await capture('layout-tags');
+  const bytes = await readFile(input.early);
+  const portSet = new Set([1, 2]);
+  const extended = Buffer.from(bytes);
+  extended.writeUInt16LE(2, 4);
+  extended.writeUInt32LE(crc32(extended.subarray(0, 32)), 32);
+  const tagged = readSnapshot(extended, 'tagged.bin', 17, portSet);
+  assert.equal(tagged.abi, 2);
+  assert.deepEqual(tagged.diagnostics, []);
+  assert.deepEqual([...tagged.records.values()].map(({ layout, phase }) => [layout, phase]),
+    Array.from({ length: 6 }, () => [0, 0]));
+  const positions = [40, 80, 120, 160];
+  const labels = [[1, 0], [2, 1], [2, 0]];
+  labels.forEach(([layout, phase], index) => {
+    extended.writeUInt16LE(layout, positions[index] + 28);
+    extended.writeUInt16LE(phase, positions[index] + 30);
+    extended.writeUInt32LE(crc32(extended.subarray(positions[index] + 4, positions[index] + 32)),
+      positions[index] + 32);
+  });
+  const mixed = readSnapshot(extended, 'mixed.bin', 17, portSet);
+  assert.deepEqual([...mixed.records.values()].map(({ layout, phase }) => [layout, phase]),
+    [[1, 0], [2, 1], [2, 0], [0, 0], [0, 0], [0, 0]]);
+  const illegal = Buffer.from(extended);
+  illegal.writeUInt16LE(0, positions[3] + 28);
+  illegal.writeUInt16LE(1, positions[3] + 30);
+  illegal.writeUInt32LE(crc32(illegal.subarray(positions[3] + 4, positions[3] + 32)), positions[3] + 32);
+  assert.deepEqual(readSnapshot(illegal, 'illegal.bin', 17, portSet).diagnostics,
+    [{ sequence: 4, position: positions[3], reason: 'slot-domain' }]);
+  const outOfRange = Buffer.from(extended);
+  outOfRange.writeUInt16LE(3, positions[3] + 28);
+  outOfRange.writeUInt32LE(crc32(outOfRange.subarray(positions[3] + 4, positions[3] + 32)),
+    positions[3] + 32);
+  assert.equal(readSnapshot(outOfRange, 'range.bin', 17, portSet).diagnostics[0].reason,
+    'slot-domain');
 });

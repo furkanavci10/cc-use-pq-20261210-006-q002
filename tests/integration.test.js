@@ -4,13 +4,16 @@ import { after, before, test } from 'node:test';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compileController, gatewayRows, makeStation, writeManifest } from '../fixtures/station.js';
+import {
+  compileController, gatewayRows, makeStation, mixedGatewayRows, writeManifest,
+} from '../fixtures/station.js';
 import { explain, inspectBundle } from '../audit/inspection.js';
 import { qualityWindow } from '../audit/quality.js';
 import { publishReport, readReport, verifyReport } from '../audit/report-file.js';
 import { tracePoint } from '../audit/trace.js';
 import { parseVisits, reviewVisits } from '../station/visits.js';
 import { sha256 } from '../recorder/contract.js';
+import { connectorTotals } from '../audit/reconcile.js';
 
 let work;
 let executable;
@@ -41,6 +44,9 @@ function cli(code, ...args) {
 function visit(id, selectedAt, arrivedAt, overrides = {}) {
   return { id, connector: 'dc', selectedPort: 'north-dc', seenReceipt: 'a-free',
     selectedAt, arrivedAt, ...overrides };
+}
+function qualify(report) {
+  return { connectorSummary: connectorTotals(report.ports, true) };
 }
 function ndjson(rows) {
   return Buffer.from(rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
@@ -225,4 +231,75 @@ test('到场重放输入与摘要边界通过普通命令办理', async () => {
   assert.throws(() => parseVisits(ndjson([visit('late', 28, 27)])), /到场时间/);
   await writeFile(visitPath, 'malformed\n');
   assert.match(cli(1, 'visits', reportPath, visitPath), /第 1 行不是有效 JSON/);
+});
+
+test('混用布局的同一启动区分既有会话、新客引导错误和未知归属边界', async () => {
+  const { directory, report } = await supplied('mixed', 'mixed', mixedGatewayRows());
+  assert.equal(report.schema, 2);
+  const north = report.ports[0];
+  const south = report.ports[1];
+  const legacy = interval(report, 27);
+  assert.equal(legacy.classification, 'matched');
+  assert.equal(legacy.site.layout, undefined);
+  assert.deepEqual(legacy.layout, { layout: 'legacy', phase: 'normal', proven: true });
+  assert.deepEqual(legacy.service, { layout: 'legacy', phase: 'normal', proven: true,
+    existingSession: 'continue', newSession: 'accept' });
+  const transition = interval(report, 37);
+  assert.equal(transition.classification, 'transition-misguidance');
+  assert.equal(transition.effect, 'misdirected');
+  assert.equal(transition.layout.phase, 'transition');
+  assert.equal(transition.service.existingSession, 'continue');
+  assert.equal(transition.service.newSession, 'hold');
+  assert.equal(transition.platform.receipt.id, 'm-free-north');
+  assert.equal(transition.platform.receipt.sourceAssessment, 'supported');
+  assert.equal(interval(report, 42).platform.receipt.sourceAssessment, 'source-transition-hold');
+  const boundary = interval(report, 47);
+  assert.equal(boundary.classification, 'layout-unproven');
+  assert.deepEqual(boundary.service,
+    { layout: 'unknown', phase: 'unknown', proven: false, existingSession: 'unknown', newSession: 'unknown' });
+  assert.equal(boundary.site.reason, 'confirmed-idle');
+  assert.equal(north.layoutBoundaries[0].from, 45);
+  assert.equal(north.layoutBoundaries[0].to, 55);
+  assert.deepEqual(report.layouts.misguidance.map(({ port, from, to, receipt }) =>
+    [port, from, to, receipt]), [
+    ['north-dc', 35, 41, 'm-free-north'], ['north-dc', 41, 45, 'm-hold-north'],
+  ]);
+  assert.deepEqual(report.layouts.boundaries.map(({ port, from, to }) => [port, from, to]), [
+    ['north-dc', 45, 55], ['south-ac', 10, 12], ['south-ac', 52, 62],
+  ]);
+  assert.deepEqual(south.layouts.map(({ layout, phase, duration }) => [layout, phase, duration]),
+    [['legacy', 'normal', 68], ['unknown', 'unknown', 12]]);
+  assert.equal(south.misguidance.length, 0);
+  assert.equal(south.timeline.at(-1).service.newSession, 'accept');
+  const recomputed = qualify(report);
+  assert.deepEqual(recomputed.connectorSummary, report.connectorSummary);
+  const path = join(work, 'mixed-report.json');
+  const written = cli(0, 'audit', directory, path);
+  // A mixed report still replays against the original captured documents.
+  assert.equal(cli(0, 'verify', path, directory, written.sha256).replayed, true);
+  assert.equal(cli(0, 'explain', path, 'north-dc', '37').service.newSession, 'hold');
+  const visitInput = join(work, 'mixed-visits.ndjson');
+  await writeFile(visitInput, ndjson([
+    visit('held', 26, 37, { seenReceipt: 'm-free-north' }),
+    visit('ok', 34, 58, { seenReceipt: 'm-free-north' }),
+    visit('unknown', 34, 48, { seenReceipt: 'm-free-north' }),
+    visit('south', 26, 33, { connector: 'ac', selectedPort: 'south-ac',
+      seenReceipt: 'm-free-south' }),
+  ]));
+  const review = cli(0, 'visits', path, visitInput);
+  assert.deepEqual(review.results.map(({ id, outcome, reason }) => [id, outcome, reason]), [
+    ['held', 'misdirected', 'transition-new-session-hold'],
+    ['ok', 'served', 'port-usable-at-arrival'],
+    ['unknown', 'undetermined', 'layout-unproven'],
+    ['south', 'served', 'port-usable-at-arrival'],
+  ]);
+  const quality = cli(0, 'quality', path, 'dc', '30', '45');
+  assert.equal(quality.metrics.classifications['transition-misguidance'], 10);
+  assert.deepEqual(quality.tasks.map(({ category, reason }) => [category, reason]), [
+    ['dispatch', 'transition-new-session-hold'], ['dispatch', 'transition-new-session-hold'],
+  ]);
+  const traced = cli(0, 'trace', path, directory, 'north-dc', '37');
+  assert.equal(traced.sources.layout.phase, 'transition');
+  assert.equal(traced.sources.frame.slotOffset, 280);
+  assert.equal(traced.sources.publication.offer.message.id, 'm-free-north');
 });

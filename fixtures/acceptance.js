@@ -23,6 +23,8 @@ try {
   await makeStation(executable, fault, 'fault');
   await makeStation(executable, torn, 'torn');
   await makeStation(executable, repaired, 'repaired');
+  const mixed = join(work, 'mixed');
+  await makeStation(executable, mixed, 'mixed');
   const filename = join(work, 'report.json');
   const receipt = cli('audit', fault, filename);
   const visible = cli('explain', filename, 'north-dc', '31');
@@ -40,10 +42,33 @@ try {
   const recovered = cli('summary', repaired);
   assert.equal(recovered.controller.missing, 0);
   assert.equal(recovered.controller.unusableCopies[0].reason, 'torn-slot');
+  const mixedFile = join(work, 'mixed-report.json');
+  const mixedReceipt = cli('audit', mixed, mixedFile);
+  const transitional = cli('explain', mixedFile, 'north-dc', '37');
+  assert.equal(transitional.classification, 'transition-misguidance');
+  assert.deepEqual([transitional.service.existingSession, transitional.service.newSession],
+    ['continue', 'hold']);
+  assert.equal(transitional.platform.receipt.id, 'm-free-north');
+  const legacyPort = cli('explain', mixedFile, 'south-ac', '37');
+  assert.deepEqual([legacyPort.layout.layout, legacyPort.service.newSession], ['legacy', 'accept']);
+  const boundary = cli('explain', mixedFile, 'north-dc', '47');
+  assert.deepEqual([boundary.classification, boundary.service.newSession],
+    ['layout-unproven', 'unknown']);
+  const errors = cli('quality', mixedFile, 'dc', '30', '45').tasks;
+  assert.deepEqual(errors.map(({ category, reason }) => [category, reason]), [
+    ['dispatch', 'transition-new-session-hold'], ['dispatch', 'transition-new-session-hold'],
+  ]);
+  assert.equal(cli('verify', mixedFile, mixed, mixedReceipt.sha256).replayed, true);
   console.log(JSON.stringify({
     confirmed: visible,
     uncertain: unavailable,
     recovered: { missing: recovered.controller.missing, candidates: recovered.controller.committed },
+    mixed: {
+      transitional,
+      legacyPort,
+      boundary: { classification: boundary.classification, service: boundary.service },
+      evidenceBackedErrors: errors.map(({ from, to, receipt }) => ({ from, to, receipt })),
+    },
     verified: receipt.sha256,
   }, null, 2));
 } finally {

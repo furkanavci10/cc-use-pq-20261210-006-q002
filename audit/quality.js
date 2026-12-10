@@ -1,10 +1,11 @@
-import { classifications } from './reconcile.js';
+import { classificationSet } from './reconcile.js';
 
 const NEEDS_CHECK = new Set(['unconfirmed-free', 'site-unknown', 'both-unknown',
-  'platform-unknown']);
+  'platform-unknown', 'layout-unproven']);
 
 function criteria(row) {
   if (row.classification === 'false-free') return 'dispatch';
+  if (row.classification === 'transition-misguidance') return 'dispatch';
   if (row.classification === 'hidden-free') return 'publish';
   if (row.classification === 'wrong-restriction') return 'refresh';
   if (NEEDS_CHECK.has(row.classification)) return 'verify';
@@ -14,6 +15,8 @@ function criteria(row) {
 function detail(row) {
   if (row.classification === 'platform-unknown') return 'publication-unconfirmed';
   if (row.classification === 'both-unknown') return 'controller-and-publication-unconfirmed';
+  if (row.classification === 'transition-misguidance') return 'transition-new-session-hold';
+  if (row.classification === 'layout-unproven') return 'layout-unproven';
   return row.site.reason;
 }
 
@@ -45,6 +48,7 @@ export function qualityWindow(report, connector, from, to) {
   if (!['ac', 'all', 'dc'].includes(connector)) {
     throw new Error('质检接口筛选须为 ac、dc 或 all');
   }
+  const extended = report.schema === 2;
   const ports = report.ports.filter((port) => compatible(port, connector));
   const metrics = {
     portTime: ports.length * (to - from),
@@ -52,7 +56,9 @@ export function qualityWindow(report, connector, from, to) {
     advertisedFree: 0,
     jointlyObserved: 0,
     supportedPublication: 0,
-    classifications: Object.fromEntries(classifications.map((name) => [name, 0])),
+    classifications: Object.fromEntries(
+      classificationSet(extended).map((name) => [name, 0]),
+    ),
   };
   const tasks = [];
   for (const port of ports) {
@@ -72,6 +78,8 @@ export function qualityWindow(report, connector, from, to) {
           reason: detail(row),
           receipt: row.platform.receipt?.id ?? null,
           evidence: row.site.evidence,
+          ...(extended && row.layout ? { layout: row.layout } : {}),
+          ...(extended && row.service ? { service: row.service } : {}),
         });
       }
     }

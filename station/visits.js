@@ -54,7 +54,17 @@ function compact(row) {
     platform: row.platform.status,
     receipt: row.platform.receipt?.id ?? null,
     classification: row.classification,
+    ...(row.layout ? { layout: row.layout.layout, phase: row.layout.phase } : {}),
+    ...(row.service ? { existingSession: row.service.existingSession,
+      newSession: row.service.newSession } : {}),
   };
+}
+
+// A vehicle in this review is a new arrival by definition.  A transition
+// format that lets an existing session finish but holds new ones is not a
+// usable arrival, even when the hardware reads idle.
+function newSessionOf(row) {
+  return row?.service?.newSession ?? null;
 }
 
 function disqualifies(row) {
@@ -72,6 +82,15 @@ function visitOutcome(visit, port, first, arrival) {
     return ['undetermined', 'unproven-site-state'];
   }
   if (!disqualifies(arrival)) {
+    const newSession = newSessionOf(arrival);
+    if (newSession === 'hold') {
+      return arrival.platform.status === 'free'
+        ? ['misdirected', 'transition-new-session-hold']
+        : ['lost-en-route', 'public-state-already-corrected'];
+    }
+    if (newSession === 'unknown') {
+      return ['undetermined', 'layout-unproven'];
+    }
     return ['served', 'port-usable-at-arrival'];
   }
   if (disqualifies(first)) {
@@ -90,7 +109,8 @@ function alternatives(visit, ports, report, selected) {
   return ports
     .filter(({ id, connector }) => id !== selected?.id && connector === visit.connector)
     .map((port) => ({ port, row: seek(port.timeline, visit.arrivedAt) }))
-    .filter(({ row }) => row?.site.state === 'available')
+    .filter(({ row }) => row?.site.state === 'available'
+      && (row.service ? row.service.newSession === 'accept' : true))
     .map(({ port, row }) => ({
       port: port.id,
       visible: row.platform.status === 'free',

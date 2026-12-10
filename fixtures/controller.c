@@ -86,6 +86,85 @@ static void idle(struct recorder *rec, uint32_t tick, uint16_t port) {
     observe(rec, tick, port, IDLE, 0, port == 1 ? 80 : 32, 0, 0);
 }
 
+
+/* The mixed rehearsal keeps one boot and switches collection format per port.
+   ABI 2 reuses the former reserved word for a per-slot layout tag and an
+   upgrade phase tag.  Tag zero is structurally valid and deliberately leaves
+   the record without a proven layout. */
+enum { LAYOUT_LEGACY = 1, LAYOUT_EXTENDED = 2, PHASE_TRANSITION = 1 };
+
+static void fill(struct slot *rows, uint32_t seq, uint32_t tick, uint16_t port,
+                 uint16_t bits, uint16_t fault, uint16_t amps, uint32_t session,
+                 int32_t watts, uint16_t layout, uint16_t phase) {
+    struct slot *row = &rows[seq - 1];
+    row->begin = 2 * seq;
+    row->sequence = seq;
+    row->tick = tick;
+    row->port = port;
+    row->bits = bits;
+    row->fault = fault;
+    row->available_amps = amps;
+    row->session = session;
+    row->meter_watts = watts;
+    row->reserved = ((uint32_t)phase << 16) | layout;
+    row->checksum = checksum(&row->sequence, 28);
+    row->end = 2 * seq;
+}
+
+static int mixed_snapshot(uint16_t abi, const struct slot *rows, uint32_t cursor,
+                          uint32_t tick, const char *path) {
+    struct recorder rec;
+    memset(&rec, 0, sizeof rec);
+    memcpy(rec.head.magic, "BAYR", 4);
+    rec.head.abi = abi;
+    rec.head.stride = sizeof(struct slot);
+    rec.head.capacity = CAPACITY;
+    rec.head.boot = BOOT;
+    rec.head.cursor = cursor;
+    rec.head.capture_tick = tick;
+    rec.head.begin = rec.head.end = cursor * 2;
+    rec.head.checksum = checksum(&rec.head, 32);
+    uint32_t first = cursor > CAPACITY ? cursor - CAPACITY + 1 : 1;
+    for (uint32_t seq = first; seq <= cursor; ++seq) {
+        rec.slots[(seq - 1) % CAPACITY] = rows[seq - 1];
+    }
+    FILE *file = fopen(path, "wb");
+    if (file == NULL) {
+        fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+    int complete = fwrite(&rec, sizeof rec, 1, file) == 1;
+    return fclose(file) == 0 && complete;
+}
+
+static int mixed(const char *early, const char *mid, const char *late) {
+    struct slot rows[16];
+    memset(rows, 0, sizeof rows);
+    fill(rows, 1, 10, 1, IDLE, 0, 80, 0, 0, 0, 0);
+    fill(rows, 2, 12, 2, IDLE, 0, 32, 0, 0, 0, 0);
+    fill(rows, 3, 20, 1, IDLE, 0, 80, 0, 0, 0, 0);
+    fill(rows, 4, 22, 2, IDLE, 0, 32, 0, 0, 0, 0);
+    fill(rows, 5, 30, 1, IDLE, 0, 80, 0, 0, 0, 0);
+    fill(rows, 6, 32, 2, IDLE, 0, 32, 0, 0, 0, 0);
+    fill(rows, 7, 35, 1, IDLE, 0, 80, 0, 0, LAYOUT_EXTENDED, PHASE_TRANSITION);
+    fill(rows, 8, 42, 2, IDLE, 0, 32, 0, 0, LAYOUT_LEGACY, 0);
+    fill(rows, 9, 45, 1, IDLE, 0, 80, 0, 0, 0, 0);
+    fill(rows, 10, 52, 2, IDLE, 0, 32, 0, 0, 0, 0);
+    fill(rows, 11, 55, 1, IDLE, 0, 80, 0, 0, LAYOUT_EXTENDED, 0);
+    fill(rows, 12, 62, 2, IDLE, 0, 32, 0, 0, LAYOUT_LEGACY, 0);
+    fill(rows, 13, 65, 1, IDLE, 0, 80, 0, 0, LAYOUT_EXTENDED, 0);
+    fill(rows, 14, 72, 2, IDLE, 0, 32, 0, 0, LAYOUT_LEGACY, 0);
+    fill(rows, 15, 75, 1, IDLE, 0, 80, 0, 0, LAYOUT_EXTENDED, 0);
+    fill(rows, 16, 82, 2, IDLE, 0, 32, 0, 0, LAYOUT_LEGACY, 0);
+    if (!mixed_snapshot(1, rows, 6, 40, early)) {
+        return 4;
+    }
+    if (!mixed_snapshot(2, rows, 10, 55, mid)) {
+        return 5;
+    }
+    return mixed_snapshot(2, rows, 16, 100, late) ? 0 : 6;
+}
+
 static int snapshot(struct recorder *rec, const char *path, uint32_t tick) {
     rec->head.capture_tick = tick;
     rec->head.begin = rec->head.end = rec->head.cursor * 2;
@@ -106,8 +185,12 @@ int main(int argc, char **argv) {
     int nominal = strcmp(argv[1], "nominal") == 0;
     int torn = strcmp(argv[1], "torn") == 0;
     int repaired = strcmp(argv[1], "repaired") == 0;
-    if (!nominal && !torn && !repaired && strcmp(argv[1], "fault") != 0) {
+    int mixedMode = strcmp(argv[1], "mixed") == 0;
+    if (!nominal && !torn && !repaired && !mixedMode && strcmp(argv[1], "fault") != 0) {
         return 2;
+    }
+    if (mixedMode) {
+        return mixed(argv[2], argv[3], argv[4]);
     }
     struct recorder *rec = mmap(NULL, sizeof *rec, PROT_READ | PROT_WRITE,
                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);

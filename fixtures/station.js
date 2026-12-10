@@ -55,15 +55,25 @@ export async function writeManifest(directory, manifest) {
   await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 }
 
+export const mixedGatewayRows = () => [
+  offer('m-free-north', 1, 1, 24, 'free', 3),
+  offer('m-free-south', 2, 1, 24, 'free', 4),
+  ack('m-free-north', 25),
+  ack('m-free-south', 25),
+  offer('m-hold-north', 1, 2, 40, 'free', 7),
+  ack('m-hold-north', 41),
+];
+
 export async function makeStation(executable, directory, mode = 'fault', rows = gatewayRows()) {
   await mkdir(directory, { recursive: true });
   const names = ['segment-early.bin', 'segment-retry.bin', 'segment-late.bin']
     .map((name) => join(directory, name));
   execFileSync(executable, [mode, ...names], { timeout: 5000 });
   const snapshots = await Promise.all(
-    (mode === 'repaired' ? names : [names[0], names[2]]).map(fileIdentity));
+    (mode === 'repaired' || mode === 'mixed'
+      ? names : [names[0], names[2]]).map(fileIdentity));
   const manifest = {
-    schema: 1,
+    schema: mode === 'mixed' ? 2 : 1,
     station: 'ring-rehearsal',
     boot: 17,
     period: { from: 10, to: 90 },
@@ -72,7 +82,7 @@ export async function makeStation(executable, directory, mode = 'fault', rows = 
       { index: 2, id: 'south-ac', connector: 'ac', minimumAmps: 16 },
     ],
     snapshots,
-    gateway: await writeGateway(directory, rows),
+    gateway: await writeGateway(directory, mode === 'mixed' ? mixedGatewayRows() : rows),
     policy: { maxSilence: 24, idleConfirm: 10, publicLifetime: 30 },
   };
   await writeManifest(directory, manifest);
